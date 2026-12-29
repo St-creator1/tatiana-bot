@@ -1,0 +1,10 @@
+# Formato: account_id|api_token
+# Una cuenta por linea. Las lineas que empiezan con # son ignoradas.
+# Para agregar mas cuentas, añade una linea por cada una.
+#
+# Ejemplo de como agregar otra cuenta:
+# 0123456789abcdef0123456789abcdef|cfut_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+#
+# El orden no importa: el bot elige la cuenta con menos usos en el minuto actual.
+
+2efcbc3d068b64e0ca54c58b4939ab49|cfut_ObZdLSExlLKJYsq7k9wasIwPZDn10Hfvgc4dAuSjb3a2d74c
