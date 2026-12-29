@@ -10,12 +10,12 @@ import unicodedata
 import time
 
 # ─────────────────────────────────────────────────────────────
-# ★ LIMPIAR VARIABLES DE PROXY DE HF (evita conflictos TLS)
+# ★ LIMPIAR VARIABLES DE PROXY (evita conflictos TLS en HF)
 # ─────────────────────────────────────────────────────────────
 for _proxy_var in ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'all_proxy']:
     os.environ.pop(_proxy_var, None)
 
-import httpx  # Cliente HTTP alternativo (mejor manejo de TLS en HF Spaces)
+import httpx  # Cliente HTTP alternativo
 
 app = Flask(__name__)
 
@@ -29,14 +29,14 @@ db_lock = threading.Lock()
 # ─────────────────────────────────────────────────────────────
 CF_MODEL_CHAT  = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 CF_MODEL_VOICE = "@cf/meta/llama-4-scout-17b-16e-instruct"
-CF_TIMEOUT     = 15   # segundos totales por petición
-CF_CONNECT_TMO = 8    # segundos para el handshake TLS/connect
+CF_TIMEOUT     = 15
+CF_CONNECT_TMO = 8
 
 # ─────────────────────────────────────────────────────────────
-# ★ CIRCUIT BREAKER para egress de HF (SSL intermitente)
+# ★ CIRCUIT BREAKER para egress bloqueado
 # ─────────────────────────────────────────────────────────────
 _cf_cooldown_hasta = 0.0
-CF_COOLDOWN_SEGUNDOS = 180   # 3 min de pausa tras fallo de transporte
+CF_COOLDOWN_SEGUNDOS = 180
 
 def _cf_en_cooldown():
     return time.time() < _cf_cooldown_hasta
@@ -287,25 +287,131 @@ EJEMPLOS correctos (máximo 8 palabras reales):
 - "sigues pensando en mi"     → "dime, sigues pensando en mí... yo sí"
 """
 
-def cargar_llaves_desde_txt():
-    if not os.path.exists(TXT_FILE):
+# ─────────────────────────────────────────────────────────────
+# ★ CARGA DE LLAVES: env vars + Secret Files de Render + archivo local
+# ─────────────────────────────────────────────────────────────
+def cargar_llaves():
+    """
+    Busca las llaves en este orden:
+      1) Variable de entorno (SOLO_LLAVES, CLOUDFLARE_LLAVES, etc.)
+      2) Variable de entorno SOLO_LLAVES_PATH (ruta personalizada)
+      3) /etc/secrets/solo_llaves.txt       ← Render Secret File (default)
+      4) Cualquier archivo *llaves* en /etc/secrets/
+      5) ./solo_llaves.txt                  ← archivo local en la raíz
+      6) /app/solo_llaves.txt               ← fallback común en Render
+    """
+    import glob as _glob
+    import json as _json
+
+    # ─── 1) Variables de entorno con contenido ───
+    candidatos_env = [
+        "SOLO_LLAVES", "CLOUDFLARE_LLAVES", "LLAVES",
+        "CF_ACCOUNTS", "CLOUDFLARE_ACCOUNTS", "LLAVES_TXT",
+    ]
+    contenido = None
+    fuente = None
+
+    for var in candidatos_env:
+        val = os.environ.get(var, "")
+        if val and val.strip():
+            contenido = val
+            fuente = f"env:{var}"
+            break
+
+    # ─── 2) Variable de entorno con RUTA ───
+    if not contenido:
+        ruta_env = os.environ.get("SOLO_LLAVES_PATH", "").strip()
+        if ruta_env and os.path.exists(ruta_env):
+            try:
+                with open(ruta_env, "r", encoding="utf-8") as f:
+                    contenido = f.read()
+                fuente = f"env_path:{ruta_env}"
+            except Exception as e:
+                print(f"[KEYS] Error leyendo {ruta_env}: {e}", flush=True)
+
+    # ─── 3-6) Búsqueda en el sistema de archivos ───
+    if not contenido:
+        rutas_a_probar = [
+            "/etc/secrets/solo_llaves.txt",
+            TXT_FILE,              # ./solo_llaves.txt
+            "/app/solo_llaves.txt",
+        ]
+
+        # Añadir cualquier archivo *llaves* en /etc/secrets/
+        try:
+            for p in _glob.glob("/etc/secrets/*llaves*"):
+                if p not in rutas_a_probar:
+                    rutas_a_probar.append(p)
+        except Exception:
+            pass
+
+        for ruta in rutas_a_probar:
+            if os.path.exists(ruta):
+                try:
+                    with open(ruta, "r", encoding="utf-8") as f:
+                        contenido = f.read()
+                    fuente = f"file:{ruta}"
+                    break
+                except Exception as e:
+                    print(f"[KEYS] Error leyendo {ruta}: {e}", flush=True)
+
+    if not contenido:
+        print("[KEYS] ⚠️ No se encontraron llaves. Revisado:", flush=True)
+        print("       - env vars:", candidatos_env, flush=True)
+        print("       - /etc/secrets/solo_llaves.txt", flush=True)
+        print("       - ./solo_llaves.txt", flush=True)
+        print("       - /app/solo_llaves.txt", flush=True)
         return []
-    with open(TXT_FILE, "r", encoding="utf-8") as f:
-        contenido = f.read().replace("\ufeff", "").replace("\r", "")
+
+    contenido = contenido.replace("\ufeff", "").replace("\r", "")
+    print(f"[KEYS] Cargando desde {fuente} ({len(contenido)} chars)", flush=True)
+
     llaves = []
+
+    # ─── JSON ───
+    contenido_strip = contenido.strip()
+    if contenido_strip.startswith("["):
+        try:
+            data = _json.loads(contenido_strip)
+            for item in data:
+                if isinstance(item, dict):
+                    a = str(item.get("account_id", "")).strip()
+                    t = str(item.get("api_token", "")).strip()
+                    if a and t:
+                        llaves.append((a, t))
+                elif isinstance(item, str) and "|" in item:
+                    a, t = item.split("|", 1)
+                    if a.strip() and t.strip():
+                        llaves.append((a.strip(), t.strip()))
+            print(f"[KEYS] JSON parseado: {len(llaves)} cuentas", flush=True)
+            return llaves
+        except Exception as e:
+            print(f"[KEYS] JSON inválido ({e}) — probando formato plano", flush=True)
+
+    # ─── Formato plano: \n o coma ───
+    if "\n" not in contenido and "," in contenido:
+        contenido = contenido.replace(",", "\n")
+
     for linea in contenido.split("\n"):
         linea = linea.strip()
         if not linea or linea.startswith("#"):
             continue
         if "|" not in linea:
-            print(f"[TXT] Linea ignorada (formato invalido, falta '|'): {linea[:20]}...", flush=True)
+            print(f"[KEYS] Línea ignorada (falta '|'): {linea[:40]}...", flush=True)
             continue
         account_id, api_token = linea.split("|", 1)
         account_id = account_id.strip().strip('"').strip("'")
         api_token  = api_token.strip().strip('"').strip("'")
         if account_id and api_token:
             llaves.append((account_id, api_token))
+
+    print(f"[KEYS] Total cuentas cargadas: {len(llaves)}", flush=True)
     return llaves
+
+
+# Alias para compatibilidad con el nombre anterior
+def cargar_llaves_desde_txt():
+    return cargar_llaves()
 
 def inicializar_base_datos():
     conn = sqlite3.connect(DB_NAME)
@@ -317,7 +423,7 @@ def inicializar_base_datos():
         'ultimo_minuto TEXT DEFAULT \'\', '
         'baneada_hasta TEXT DEFAULT \'\')'
     )
-    for account_id, api_token in cargar_llaves_desde_txt():
+    for account_id, api_token in cargar_llaves():
         key_text = f"{account_id}|{api_token}"
         cursor.execute('INSERT OR IGNORE INTO llaves (key_text) VALUES (?)', (key_text,))
     conn.commit()
@@ -372,7 +478,7 @@ def banear_llave(key_text, minutos=2):
     registrar_evento_llave(key_text, f"ban_short_{minutos}m")
     conn.close()
 
-def banear_hasta_reset_utc(key_text):
+def banear_hasta_reset_utc(key_text, motivo="cuota diaria agotada"):
     ahora_utc = datetime.now(pytz.UTC)
     proximo_reset_utc = ahora_utc.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
     proximo_reset_bogota = proximo_reset_utc.astimezone(ZONA_HORARIA)
@@ -390,17 +496,16 @@ def banear_hasta_reset_utc(key_text):
     )
     disponibles = cursor.fetchone()[0]
     print(
-        f"[ALERTA] Cuota diaria agotada. Baneada hasta {proximo_reset_bogota.strftime('%Y-%m-%d %H:%M')} Bogotá. "
+        f"[ALERTA] {motivo}. Baneada hasta {proximo_reset_bogota.strftime('%Y-%m-%d %H:%M')} Bogotá. "
         f"DISPONIBLES: {disponibles}", flush=True
     )
-    registrar_evento_llave(key_text, "ban_daily_reset")
+    registrar_evento_llave(key_text, f"ban_long_{motivo[:20]}")
     conn.close()
 
 # ─────────────────────────────────────────────────────────────
-# ★ LLAMADA A CLOUDFLARE WORKERS AI vía HTTPX (más estable en HF)
+# ★ LLAMADA A CLOUDFLARE WORKERS AI vía HTTPX
 # ─────────────────────────────────────────────────────────────
 def _es_error_transporte(exc):
-    """Detecta si la excepción es de red/TLS (no de HTTP lógico)."""
     if isinstance(exc, (httpx.ConnectError, httpx.ReadTimeout,
                         httpx.ConnectTimeout, httpx.RemoteProtocolError,
                         httpx.TimeoutException, httpx.NetworkError)):
@@ -412,7 +517,6 @@ def _es_error_transporte(exc):
     ])
 
 def _status_de_exc(exc):
-    """Extrae el status_code de una excepción httpx si existe."""
     if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
         return exc.response.status_code
     if hasattr(exc, "response") and exc.response is not None:
@@ -423,7 +527,6 @@ def _status_de_exc(exc):
     return None
 
 def _cuerpo_de_exc(exc):
-    """Devuelve el texto del cuerpo de la respuesta (para clasificar 429)."""
     try:
         if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
             return exc.response.text.lower()
@@ -444,19 +547,14 @@ def clasificar_error_429_cf(cuerpo_lower):
 
 def llamar_cloudflare_ai(messages, account_id, api_token, model,
                           max_tokens=160, temperature=0.92):
-    """
-    Llama a Cloudflare Workers AI usando httpx con reintento único.
-    - En errores de transporte (SSL/TLS/timeout): activa cooldown y propaga.
-    - En errores HTTP (429/401/403/etc.): propaga para que el caller decida.
-    """
     if _cf_en_cooldown():
-        raise httpx.ConnectError("CF_TRANSPORT_COOLDOWN_ACTIVE (HF egress bloqueado)")
+        raise httpx.ConnectError("CF_TRANSPORT_COOLDOWN_ACTIVE")
 
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_token}",
         "Content-Type": "application/json",
-        "Connection": "close",   # evita conexiones zombis del proxy de HF
+        "Connection": "close",
     }
     payload = {
         "model": model,
@@ -473,7 +571,6 @@ def llamar_cloudflare_ai(messages, account_id, api_token, model,
                 resp = client.post(url, headers=headers, json=payload)
 
             if resp.status_code >= 400:
-                # Convertir a HTTPStatusError para manejo uniforme
                 try:
                     _ = resp.raise_for_status()
                 except httpx.HTTPStatusError:
@@ -498,7 +595,6 @@ def llamar_cloudflare_ai(messages, account_id, api_token, model,
             return FakeCohereResponse(texto)
 
         except httpx.HTTPStatusError as e:
-            # Error HTTP lógico (429, 401, 400...) — NO activar cooldown, propagar
             raise e
         except Exception as e:
             ultimo_error = e
@@ -510,7 +606,6 @@ def llamar_cloudflare_ai(messages, account_id, api_token, model,
                 _activar_cf_cooldown(f"{type(e).__name__}: {str(e)[:80]}")
                 raise
             else:
-                # Error raro no-HTTP y no-transporte: propagar tal cual
                 raise
 
     raise ultimo_error if ultimo_error else httpx.ConnectError("CF_UNKNOWN_ERROR")
@@ -573,14 +668,15 @@ def transformar_para_voz(texto_original):
                 cuerpo = _cuerpo_de_exc(e)
                 tipo = clasificar_error_429_cf(cuerpo)
                 if tipo == "diario":
-                    banear_hasta_reset_utc(key_text)
+                    banear_hasta_reset_utc(key_text, "cuota diaria agotada")
                 else:
                     banear_llave(key_text, minutos=2)
+            elif status in (401, 403):
+                banear_hasta_reset_utc(key_text, "auth inválida (401/403)")
             continue
         except Exception as e:
             k_log = enmascarar_key(key_text)
             print(f"[VOZ-TRANSFORM ERROR intento {intento+1} key={k_log}]: {type(e).__name__}: {str(e)[:150]}", flush=True)
-            # Si es cooldown, no seguir intentando
             if _cf_en_cooldown():
                 return texto_original
             continue
@@ -843,7 +939,6 @@ REGLAS ESTRICTAS E INQUEBRANTABLES:
 
         respuesta_valida = None
         for intento in range(3):
-            # Si el cooldown está activo, saltamos directo al respaldo de emergencia
             if _cf_en_cooldown():
                 print(f"[{ahora_str}] Cooldown activo — respuesta de emergencia directa", flush=True)
                 break
@@ -902,7 +997,7 @@ REGLAS ESTRICTAS E INQUEBRANTABLES:
                     tipo = clasificar_error_429_cf(cuerpo)
                     if tipo == "diario":
                         print(f"[CLASIFICACION] Cuota diaria de Neuronas agotada — ban hasta reset 00:00 UTC", flush=True)
-                        banear_hasta_reset_utc(KEY_ROTATIVA)
+                        banear_hasta_reset_utc(KEY_ROTATIVA, "cuota diaria agotada")
                     elif tipo == "minuto":
                         print(f"[CLASIFICACION] Rate limit por minuto — pausa 2 min", flush=True)
                         banear_llave(KEY_ROTATIVA, minutos=2)
@@ -913,7 +1008,7 @@ REGLAS ESTRICTAS E INQUEBRANTABLES:
 
                 if status_code in (401, 403):
                     print(f"[CLASIFICACION] Auth inválida (401/403) — baneo largo de la cuenta", flush=True)
-                    banear_hasta_reset_utc(KEY_ROTATIVA)
+                    banear_hasta_reset_utc(KEY_ROTATIVA, "auth inválida (401/403) — revisa el token")
                     continue
 
                 if status_code in (400, 404):
@@ -928,7 +1023,6 @@ REGLAS ESTRICTAS E INQUEBRANTABLES:
                 continue
 
             except Exception as e:
-                # Errores de transporte (SSL/TLS/timeout/cooldown)
                 k_log = enmascarar_key(KEY_ROTATIVA)
                 print(f"[ERROR CF TRANSPORTE INTENTO {intento+1}] KEY: {k_log} | {type(e).__name__}: {str(e)[:200]}", flush=True)
                 if _cf_en_cooldown():
@@ -994,6 +1088,63 @@ def stats_llaves():
         "cf_en_cooldown": _cf_en_cooldown()
     }), 200
 
+@app.route('/env_status', methods=['GET'])
+def env_status():
+    import glob as _glob
+
+    vars_interes = [
+        "SOLO_LLAVES", "CLOUDFLARE_LLAVES", "LLAVES",
+        "CF_ACCOUNTS", "CLOUDFLARE_ACCOUNTS", "LLAVES_TXT",
+        "SOLO_LLAVES_PATH",
+    ]
+    encontradas = {}
+    for v in vars_interes:
+        val = os.environ.get(v)
+        if val:
+            encontradas[v] = {
+                "presente": True,
+                "longitud": len(val),
+                "preview": val[:20] + "..." if len(val) > 20 else val
+            }
+        else:
+            encontradas[v] = {"presente": False}
+
+    archivos_secrets = []
+    try:
+        for p in _glob.glob("/etc/secrets/*"):
+            try:
+                size = os.path.getsize(p)
+                archivos_secrets.append({"path": p, "size": size})
+            except Exception:
+                archivos_secrets.append({"path": p, "size": -1})
+    except Exception as e:
+        archivos_secrets.append({"error": str(e)})
+
+    llaves = cargar_llaves()
+    llaves_resumen = [
+        {"account_id": a[:8] + "..." if len(a) > 8 else a,
+         "api_token_preview": t[:8] + "..." if len(t) > 8 else t,
+         "api_token_len": len(t)}
+        for (a, t) in llaves
+    ]
+
+    return jsonify({
+        "env_vars_detectadas": encontradas,
+        "archivos_en_etc_secrets": archivos_secrets,
+        "llaves_cargadas": len(llaves),
+        "detalle_llaves": llaves_resumen,
+        "archivo_txt_en_cwd": os.path.exists(TXT_FILE),
+        "archivo_txt_en_secrets": os.path.exists("/etc/secrets/solo_llaves.txt"),
+    }), 200
+
+@app.route('/health', methods=['GET'])
+def health():
+    return jsonify({
+        "status": "ok",
+        "ts": datetime.now(ZONA_HORARIA).isoformat(),
+        "cf_en_cooldown": _cf_en_cooldown()
+    }), 200
+
 @app.route('/track_voice', methods=['POST'])
 def track_voice():
     try:
@@ -1010,4 +1161,4 @@ def track_voice():
         return jsonify({"status": "error"}), 500
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=int(os.environ.get("PORT", 7860)), debug=False)
+    app.run(host='0.0.0.0', port=int(os.environ.get("PORT", 10000)), debug=False)
