@@ -27,7 +27,7 @@ db_lock = threading.Lock()
 # ─────────────────────────────────────────────────────────────
 # ★ CONFIG CLOUDFLARE WORKERS AI
 # ─────────────────────────────────────────────────────────────
-CF_MODEL_CHAT  = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+CF_MODEL_CHAT  = "@cf/qwen/qwen3.8-27b"
 CF_MODEL_VOICE = "@cf/meta/llama-4-scout-17b-16e-instruct"
 CF_TIMEOUT     = 15
 CF_CONNECT_TMO = 8
