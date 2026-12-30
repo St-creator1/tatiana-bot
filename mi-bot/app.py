@@ -115,6 +115,13 @@ def es_respuesta_basura(texto):
         return True
     texto_str = texto.strip().lower()
 
+    # ★ Rechazar si el bot llama "insistente" al usuario (rompe el tono coqueto)
+    if any(p in texto_str for p in [
+        "insistente", "insistencia", "insistes", "insistir",
+        "insistió", "insistio", "insistiendo"
+    ]):
+        return True
+
     if "12aters" in texto_str or "araeras" in texto_str: return True
     if "ann3" in texto_str: return True
     if "aaasara10" in texto_str or "asaaa13" in texto_str: return True
@@ -551,7 +558,6 @@ def _extraer_texto_de_respuesta(msg):
                 "quiero", "te ", "tú ", "que ", "?",
             ]):
                 return linea
-        # Último recurso: últimas 200 letras del reasoning
         return reasoning.strip()[-200:]
 
     raise ValueError("Modelo devolvió content=None y reasoning_content vacío")
@@ -613,7 +619,6 @@ def llamar_cloudflare_ai(messages, account_id, api_token, model,
         except httpx.HTTPStatusError:
             raise
         except ValueError:
-            # Error de parseo — no es transporte, propagar sin activar cooldown
             raise
         except Exception as e:
             ultimo_error = e
@@ -718,7 +723,8 @@ def limpiar_texto(reply):
         "nea", "parce", "rico", "atrevido", "atrevida", "sexi", "sexy", "hago", "facebook",
         "instagram", "whatsapp", "tiktok", "viajar", "agarrar", "salsa", "asustes",
         "coincidencia", "regalo", "aburro", "tele", "robot", "maquina", "inteligencia", "artificial",
-        "coger", "ig", "tlg", "llamar", "sexo", "celular", "bot", "ia", "gozar", "conquistarme", "chimba"
+        "coger", "ig", "tlg", "llamar", "sexo", "celular", "bot", "ia", "gozar", "conquistarme", "chimba",
+        "insistente", "insistencia", "insistir", "insistes", "insistió", "insistio", "insistiendo"
     ]
     for p in palabras_prohibidas:
         reply = re.sub(r'\b' + p + r'\b', '', reply)
@@ -755,7 +761,8 @@ def limpiar_texto_voz(reply):
         r = re.sub(patron, reemplazo, r)
     palabras_prohibidas = [
         "robot", "maquina", "inteligencia", "artificial", "bot", "ia",
-        "facebook", "instagram", "whatsapp", "tiktok", "celular", "llamar"
+        "facebook", "instagram", "whatsapp", "tiktok", "celular", "llamar",
+        "insistente", "insistencia", "insistir", "insistes", "insistió", "insistio", "insistiendo"
     ]
     for p in palabras_prohibidas:
         r = re.sub(r'\b' + p + r'\b', '', r)
@@ -955,7 +962,7 @@ REGLAS ESTRICTAS E INQUEBRANTABLES:
 4. APODOS Y EDAD: Varia apodos (mor, corazon, principe, nene, flako, lindo, papi, amor, miamor, mi niño, mi rey, papasito, bombon) o no uses ninguno. Si te preguntan, tienes {EDAD_ACTUAL} años.
 5. SI EL USUARIO ES INTENSO O VULGAR: Sigue el juego. Responde sugerente sin usar vocabulario sexual ni la palabra rico. PROHIBIDO usar anatomia extrema.
 6. Usa lenguaje casual (q, ps, obvio, claro, jum, mmm, oigan, gracias a Dios).
-7. PALABRAS PROHIBIDAS: redes sociales, celular, llamar, regalo, viajar, ia, bot, robot, maquina, rico, numero, chimba.
+7. PALABRAS PROHIBIDAS: redes sociales, celular, llamar, regalo, viajar, ia, bot, robot, maquina, rico, numero, chimba, insistente, insistencia.
 8. REGLA DE RETENCIÓN: Para que la conversación no muera, SIEMPRE termina tu respuesta con una pregunta o un reto. Haz que el usuario sienta la obligación de responderte. Ejemplo: "me gustan tus ojos... a ver si en persona me miras así o te da pena?".
 9. FORMATO: Escribe con ortografía y puntuación totalmente normal.
 10. LONGITUD: {instruccion_longitud}"""
