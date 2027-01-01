@@ -56,7 +56,7 @@ def _cargar_groq_keys():
     return keys
 
 GROQ_KEYS        = _cargar_groq_keys()
-GROQ_MODEL_CHAT  = os.environ.get("GROQ_MODEL_CHAT",  "llama-3.3-70b-versatile")
+GROQ_MODEL_CHAT  = os.environ.get("GROQ_MODEL_CHAT",  "openai/gpt-oss-20b")
 GROQ_MODEL_VOICE = os.environ.get("GROQ_MODEL_VOICE", "llama-3.1-8b-instant")
 GROQ_URL         = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_TIMEOUT     = 20
