@@ -10,12 +10,12 @@ import unicodedata
 import time
 
 # ─────────────────────────────────────────────────────────────
-# ★ LIMPIAR VARIABLES DE PROXY (evita conflictos TLS en HF)
+# ★ LIMPIAR VARIABLES DE PROXY
 # ─────────────────────────────────────────────────────────────
 for _proxy_var in ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'all_proxy']:
     os.environ.pop(_proxy_var, None)
 
-import httpx  # Cliente HTTP alternativo
+import httpx
 
 app = Flask(__name__)
 
@@ -25,7 +25,7 @@ TXT_FILE = "solo_llaves.txt"
 db_lock = threading.Lock()
 
 # ─────────────────────────────────────────────────────────────
-# ★ CONFIG CLOUDFLARE WORKERS AI
+# ★ CONFIG CLOUDFLARE (PROVEEDOR PRIMARIO)
 # ─────────────────────────────────────────────────────────────
 CF_MODEL_CHAT  = "@cf/qwen/qwen3.8-27b"
 CF_MODEL_VOICE = "@cf/qwen/qwen3.8-27b"
@@ -33,7 +33,45 @@ CF_TIMEOUT     = 15
 CF_CONNECT_TMO = 8
 
 # ─────────────────────────────────────────────────────────────
-# ★ PREFIJOS DE BOT (para detectar líneas del bot en el historial)
+# ★ CONFIG GROQ (PROVEEDOR FALLBACK — rotación round-robin)
+# ─────────────────────────────────────────────────────────────
+def _cargar_groq_keys():
+    keys = []
+    env_val = os.environ.get("GROQ_KEYS", "")
+    if env_val:
+        keys = [k.strip() for k in env_val.split(",") if k.strip()]
+    if not keys:
+        for path in ["/etc/secrets/groq_keys.txt", "groq_keys.txt"]:
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        for linea in f:
+                            linea = linea.strip()
+                            if linea and not linea.startswith("#"):
+                                keys.append(linea)
+                    print(f"[GROQ] Leídas {len(keys)} keys desde {path}", flush=True)
+                    break
+                except Exception as e:
+                    print(f"[GROQ] Error leyendo {path}: {e}", flush=True)
+    return keys
+
+GROQ_KEYS        = _cargar_groq_keys()
+GROQ_MODEL_CHAT  = os.environ.get("GROQ_MODEL_CHAT",  "llama-3.3-70b-versatile")
+GROQ_MODEL_VOICE = os.environ.get("GROQ_MODEL_VOICE", "llama-3.1-8b-instant")
+GROQ_URL         = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_TIMEOUT     = 20
+
+_groq_key_index = 0
+_groq_cooldowns = {}
+_groq_lock      = threading.Lock()
+
+if GROQ_KEYS:
+    print(f"[GROQ] {len(GROQ_KEYS)} keys cargadas — fallback de Cloudflare", flush=True)
+else:
+    print(f"[GROQ] ⚠️ Sin GROQ_KEYS configuradas — solo Cloudflare", flush=True)
+
+# ─────────────────────────────────────────────────────────────
+# ★ PREFIJOS DE BOT
 # ─────────────────────────────────────────────────────────────
 PREFIJOS_BOT = ("bot", "tatiana", "camila", "valentina", "daniela",
                 "mariana", "natalia", "ia", "sistema")
@@ -52,7 +90,7 @@ def _extraer_texto_bot(linea):
     return linea.strip()
 
 # ─────────────────────────────────────────────────────────────
-# ★ CIRCUIT BREAKER para egress bloqueado
+# ★ CIRCUIT BREAKER (CF)
 # ─────────────────────────────────────────────────────────────
 _cf_cooldown_hasta = 0.0
 CF_COOLDOWN_SEGUNDOS = 180
@@ -71,7 +109,7 @@ audios_pedidos = {}
 frases_recientes_por_user = {}
 
 # ─────────────────────────────────────────────────────────────
-# ★ TRACKER DE COMPORTAMIENTO POR CUENTA (ventana de 2 horas)
+# ★ TRACKER DE COMPORTAMIENTO (2h) — CF
 # ─────────────────────────────────────────────────────────────
 eventos_por_llave = {}
 VENTANA_TRACKER_HORAS = 2
@@ -110,7 +148,7 @@ def limpiar_eventos_llaves_viejos():
                 del eventos_por_llave[k]
 
 # ─────────────────────────────────────────────────────────────
-# ★ HELPERS DE LLAVES CLOUDFLARE (account_id|api_token)
+# ★ HELPERS DE LLAVES CF
 # ─────────────────────────────────────────────────────────────
 def parsear_key(key_text):
     if not key_text or "|" not in key_text:
@@ -127,27 +165,24 @@ def enmascarar_key(key_text):
     return key_text[:8] + "..."
 
 # ─────────────────────────────────────────────────────────────
-# ★ DETECCIÓN DE RESPUESTAS BASURA / IDIOMA MIXTO
+# ★ DETECCIÓN DE RESPUESTAS BASURA
 # ─────────────────────────────────────────────────────────────
 def es_respuesta_basura(texto, prohibir_muletilla=False):
     if not texto:
         return True
     texto_str = texto.strip().lower()
 
-    # ★ Rechazar si el bot llama "insistente" al usuario
     if any(p in texto_str for p in [
         "insistente", "insistencia", "insistes", "insistir",
         "insistió", "insistio", "insistiendo"
     ]):
         return True
 
-    # ★ Rechazar si el bot llama "intenso"/"intensa" al usuario
     if any(p in texto_str for p in [
         "intenso", "intensa", "intensito", "intensita"
     ]):
         return True
 
-    # ★ Rechazar formas femeninas dirigidas al usuario (el usuario es hombre)
     if re.search(r'^\s*tranquila\b', texto_str):
         return True
     if re.search(r'[,;.]\s*tranquila\b', texto_str):
@@ -159,7 +194,6 @@ def es_respuesta_basura(texto, prohibir_muletilla=False):
     if re.search(r'\b(estate|estáte|sientete|siéntete)\s+tranquila\b', texto_str):
         return True
 
-    # ★ Rechazar DOS apodos juntos en el mismo mensaje
     apodos_regex = r'\b(mor|corazon|principe|nene|flako|lindo|papi|amor|miamor|bombon|guapo|chico|rey|niño)\b'
     apodos_encontrados = re.findall(apodos_regex, texto_str)
     if len(apodos_encontrados) >= 2:
@@ -168,7 +202,6 @@ def es_respuesta_basura(texto, prohibir_muletilla=False):
         if len(apodos_restantes) >= 2:
             return True
 
-    # ★ Moderar muletillas "mmm / mm / jum"
     muletillas = re.findall(r'\b(mmm+|mm+|jum+)\b', texto_str)
     if muletillas:
         if prohibir_muletilla:
@@ -210,7 +243,7 @@ def contiene_ingles_sospechoso(texto):
     return any(p in texto_low for p in palabras_ingles_comunes)
 
 # ─────────────────────────────────────────────────────────────
-# ★ FRASES PREDEFINIDAS — DÍA Y NOCHE, CON VARIEDAD
+# ★ FRASES PREDEFINIDAS
 # ─────────────────────────────────────────────────────────────
 PREDEFINED_RESPONSES = {
     "es muy emparejado para ti": {
@@ -351,7 +384,7 @@ EJEMPLOS correctos (máximo 8 palabras reales):
 """
 
 # ─────────────────────────────────────────────────────────────
-# ★ CARGA DE LLAVES: env vars + Secret Files de Render + archivo local
+# ★ CARGA DE LLAVES CLOUDFLARE
 # ─────────────────────────────────────────────────────────────
 def cargar_llaves():
     import glob as _glob
@@ -405,11 +438,7 @@ def cargar_llaves():
                     print(f"[KEYS] Error leyendo {ruta}: {e}", flush=True)
 
     if not contenido:
-        print("[KEYS] ⚠️ No se encontraron llaves. Revisado:", flush=True)
-        print("       - env vars:", candidatos_env, flush=True)
-        print("       - /etc/secrets/solo_llaves.txt", flush=True)
-        print("       - ./solo_llaves.txt", flush=True)
-        print("       - /app/solo_llaves.txt", flush=True)
+        print("[KEYS] ⚠️ No se encontraron llaves CF", flush=True)
         return []
 
     contenido = contenido.replace("\ufeff", "").replace("\r", "")
@@ -452,7 +481,7 @@ def cargar_llaves():
         if account_id and api_token:
             llaves.append((account_id, api_token))
 
-    print(f"[KEYS] Total cuentas cargadas: {len(llaves)}", flush=True)
+    print(f"[KEYS] Total cuentas CF cargadas: {len(llaves)}", flush=True)
     return llaves
 
 
@@ -520,7 +549,7 @@ def banear_llave(key_text, minutos=2):
         (ahora.isoformat(),)
     )
     disponibles = cursor.fetchone()[0]
-    print(f"[ALERTA] Cuenta baneada {minutos} min (rate limit). DISPONIBLES: {disponibles}", flush=True)
+    print(f"[ALERTA] Cuenta CF baneada {minutos} min. DISPONIBLES: {disponibles}", flush=True)
     registrar_evento_llave(key_text, f"ban_short_{minutos}m")
     conn.close()
 
@@ -542,14 +571,14 @@ def banear_hasta_reset_utc(key_text, motivo="cuota diaria agotada"):
     )
     disponibles = cursor.fetchone()[0]
     print(
-        f"[ALERTA] {motivo}. Baneada hasta {proximo_reset_bogota.strftime('%Y-%m-%d %H:%M')} Bogotá. "
+        f"[ALERTA] CF: {motivo}. Baneada hasta {proximo_reset_bogota.strftime('%Y-%m-%d %H:%M')} Bogotá. "
         f"DISPONIBLES: {disponibles}", flush=True
     )
     registrar_evento_llave(key_text, f"ban_long_{motivo[:20]}")
     conn.close()
 
 # ─────────────────────────────────────────────────────────────
-# ★ LLAMADA A CLOUDFLARE WORKERS AI vía HTTPX
+# ★ CLOUDFLARE — LLAMADA
 # ─────────────────────────────────────────────────────────────
 def _es_error_transporte(exc):
     if isinstance(exc, (httpx.ConnectError, httpx.ReadTimeout,
@@ -683,6 +712,142 @@ def llamar_cloudflare_ai(messages, account_id, api_token, model,
 
     raise ultimo_error if ultimo_error else httpx.ConnectError("CF_UNKNOWN_ERROR")
 
+# ─────────────────────────────────────────────────────────────
+# ★ GROQ — LLAMADAS Y ROTACIÓN
+# ─────────────────────────────────────────────────────────────
+def _activar_groq_cooldown(key, segundos, motivo=""):
+    with _groq_lock:
+        _groq_cooldowns[key] = time.time() + segundos
+    print(f"[GROQ] Key {key[:8]}... en cooldown {int(segundos)}s — {motivo}", flush=True)
+
+def _siguiente_groq_key():
+    global _groq_key_index
+    if not GROQ_KEYS:
+        return None
+    ahora = time.time()
+    with _groq_lock:
+        for _ in range(len(GROQ_KEYS)):
+            key = GROQ_KEYS[_groq_key_index % len(GROQ_KEYS)]
+            _groq_key_index += 1
+            if ahora >= _groq_cooldowns.get(key, 0):
+                return key
+    return None
+
+def _llamar_groq_una_vez(key, messages, max_tokens, temperature, model):
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Connection": "close",
+    }
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    timeout = httpx.Timeout(GROQ_TIMEOUT, connect=8)
+    with httpx.Client(timeout=timeout, trust_env=False) as client:
+        resp = client.post(GROQ_URL, headers=headers, json=payload)
+
+    if resp.status_code == 429:
+        cuerpo = resp.text.lower()
+        if "per day" in cuerpo or "tpd" in cuerpo or "tokens per day" in cuerpo:
+            _activar_groq_cooldown(key, 24 * 3600, "cuota diaria agotada")
+        elif "per minute" in cuerpo or "rpm" in cuerpo or "tpm" in cuerpo:
+            _activar_groq_cooldown(key, 60, "rate limit por minuto")
+        else:
+            _activar_groq_cooldown(key, 60, "429 genérico")
+        raise RuntimeError(f"Groq 429: {cuerpo[:120]}")
+
+    if resp.status_code in (401, 403):
+        _activar_groq_cooldown(key, 24 * 3600, f"auth {resp.status_code}")
+        raise RuntimeError(f"Groq auth {resp.status_code}")
+
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Groq HTTP {resp.status_code}: {resp.text[:120]}")
+
+    data = resp.json()
+    try:
+        texto = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError(f"Groq respuesta sin texto: {str(data)[:120]}")
+
+    if not texto or not texto.strip():
+        raise RuntimeError("Groq respuesta vacía")
+
+    return texto.strip().lower()
+
+def _intentar_groq(messages, max_tokens, temperature, model, ya_uso_muletilla, NOMBRES):
+    if not GROQ_KEYS:
+        return None
+
+    max_intentos = min(3, len(GROQ_KEYS))
+    for intento in range(max_intentos):
+        key = _siguiente_groq_key()
+        if not key:
+            print(f"[GROQ] Todas las keys en cooldown (intento {intento+1})", flush=True)
+            return None
+
+        k_short = key[:8] + "..."
+        try:
+            texto = _llamar_groq_una_vez(key, messages, max_tokens, temperature, model)
+        except Exception as e:
+            print(f"[GROQ] intento {intento+1} key={k_short} falló: {type(e).__name__}: {str(e)[:120]}", flush=True)
+            continue
+
+        texto_limpio = re.sub(r'^(bot|' + '|'.join(NOMBRES) + r'|ia|sistema):\s*', '', texto)
+
+        if es_respuesta_basura(texto_limpio, prohibir_muletilla=ya_uso_muletilla):
+            print(f"[GROQ] intento {intento+1} basura detectada, reintentando", flush=True)
+            continue
+        if contiene_ingles_sospechoso(texto_limpio):
+            print(f"[GROQ] intento {intento+1} inglés detectado, reintentando", flush=True)
+            continue
+        if len(texto_limpio) > 220:
+            print(f"[GROQ] intento {intento+1} muy largo, reintentando", flush=True)
+            continue
+
+        print(f"[GROQ OK] intento {intento+1} key={k_short} modelo={model}", flush=True)
+        return texto_limpio
+
+    return None
+
+def _intentar_groq_voz(texto_original):
+    if not GROQ_KEYS:
+        return None
+
+    max_intentos = min(3, len(GROQ_KEYS))
+    for intento in range(max_intentos):
+        key = _siguiente_groq_key()
+        if not key:
+            return None
+
+        try:
+            texto = _llamar_groq_una_vez(
+                key,
+                messages=[
+                    {"role": "system", "content": PROMPT_VOZ},
+                    {"role": "user", "content": f"Transforma este mensaje: {texto_original}"}
+                ],
+                max_tokens=80,
+                temperature=0.45,
+                model=GROQ_MODEL_VOICE
+            )
+            texto = texto.strip('"').strip("'")
+            if len(texto) < 5:
+                continue
+            if contar_palabras_sin_puntuacion(texto) > 8:
+                texto = recortar_a_palabras(texto, 8)
+            return texto
+        except Exception as e:
+            print(f"[GROQ-VOZ] intento {intento+1} falló: {str(e)[:120]}", flush=True)
+            continue
+
+    return None
+
+# ─────────────────────────────────────────────────────────────
+# ★ HELPERS COMUNES
+# ─────────────────────────────────────────────────────────────
 def contar_palabras_sin_puntuacion(texto):
     limpio = re.sub(r'[,.]', '', texto)
     limpio = re.sub(r'\.{2,}', '', limpio)
@@ -704,12 +869,12 @@ def recortar_a_palabras(texto, max_palabras=8):
 def transformar_para_voz(texto_original):
     for intento in range(3):
         if _cf_en_cooldown():
-            print(f"[VOZ-TRANSFORM] Cooldown activo — enviando original: '{texto_original}'", flush=True)
-            return texto_original
+            print(f"[VOZ-TRANSFORM] Cooldown CF activo — probando Groq", flush=True)
+            break
         key_text = obtener_llave_disponible()
         if not key_text:
-            print(f"[VOZ-TRANSFORM] Sin cuentas disponibles — enviando original: '{texto_original}'", flush=True)
-            return texto_original
+            print(f"[VOZ-TRANSFORM] Sin cuentas CF — probando Groq", flush=True)
+            break
         account_id, api_token = parsear_key(key_text)
         if not account_id or not api_token:
             continue
@@ -731,13 +896,12 @@ def transformar_para_voz(texto_original):
                 continue
             if contar_palabras_sin_puntuacion(resultado) > 8:
                 resultado = recortar_a_palabras(resultado, 8)
-            print(f"[VOZ-TRANSFORM OK intento {intento+1}] '{texto_original}' -> '{resultado}'", flush=True)
+            print(f"[VOZ-TRANSFORM CF OK intento {intento+1}] '{texto_original}' -> '{resultado}'", flush=True)
             return resultado
         except httpx.HTTPStatusError as e:
             status = _status_de_exc(e)
             cuerpo = _cuerpo_de_exc(e)
             k_log = enmascarar_key(key_text)
-            # ★ NUEVO: incluir BODY del error para diagnosticar
             print(f"[VOZ-TRANSFORM HTTP {status} intento {intento+1} key={k_log} | BODY: {cuerpo[:200]}]", flush=True)
             if status == 429:
                 tipo = clasificar_error_429_cf(cuerpo)
@@ -755,9 +919,17 @@ def transformar_para_voz(texto_original):
             k_log = enmascarar_key(key_text)
             print(f"[VOZ-TRANSFORM ERROR intento {intento+1} key={k_log}]: {type(e).__name__}: {str(e)[:150]}", flush=True)
             if _cf_en_cooldown():
-                return texto_original
+                break
             continue
-    print(f"[VOZ-TRANSFORM] TODAS LAS CUENTAS FALLARON — enviando original: '{texto_original}'", flush=True)
+
+    if GROQ_KEYS:
+        print(f"[VOZ-TRANSFORM] CF agotado — probando Groq", flush=True)
+        resultado_groq = _intentar_groq_voz(texto_original)
+        if resultado_groq:
+            print(f"[VOZ-TRANSFORM GROQ OK] '{texto_original}' -> '{resultado_groq}'", flush=True)
+            return resultado_groq
+
+    print(f"[VOZ-TRANSFORM] TODOS LOS PROVEEDORES FALLARON — enviando original: '{texto_original}'", flush=True)
     return texto_original
 
 def limpiar_texto(reply):
@@ -970,7 +1142,6 @@ def bot():
         solo_texto_usuario = re.sub(r'^(usuario|user):\s*', '', ultimo_mensaje, flags=re.IGNORECASE).lower()
         solo_texto_norm    = normalizar_trigger(solo_texto_usuario)
 
-        # ★ Recolectar textos recientes del bot
         textos_bot_recientes = []
         for l in lineas_historial[:-1]:
             txt = _extraer_texto_bot(l)
@@ -1010,7 +1181,6 @@ def bot():
         nombre_actual = random.choice(NOMBRES)
         cantidad_palabras_usuario = len(solo_texto_usuario.split())
 
-        # ★ Lógica de longitud con "revive" suave
         if usar_voz:
             instruccion_longitud = (
                 "RESPUESTA PARA NOTA DE VOZ: maximo 8 palabras reales. "
@@ -1062,19 +1232,21 @@ REGLAS ESTRICTAS E INQUEBRANTABLES:
         modelo_actual = CF_MODEL_VOICE if usar_voz else CF_MODEL_CHAT
 
         respuesta_valida = None
+
+        # ─── 1) Intentar con Cloudflare ───
         for intento in range(3):
             if _cf_en_cooldown():
-                print(f"[{ahora_str}] Cooldown activo — respuesta de emergencia directa", flush=True)
+                print(f"[{ahora_str}] Cooldown CF activo — salto a Groq", flush=True)
                 break
 
             KEY_ROTATIVA = obtener_llave_disponible()
             if not KEY_ROTATIVA:
-                print(f"[{ahora_str}] Sin cuentas disponibles intento {intento+1}", flush=True)
+                print(f"[{ahora_str}] Sin cuentas CF disponibles intento {intento+1}", flush=True)
                 break
 
             account_id, api_token = parsear_key(KEY_ROTATIVA)
             if not account_id or not api_token:
-                print(f"[{ahora_str}] Formato de llave inválido en TXT — saltando", flush=True)
+                print(f"[{ahora_str}] Formato de llave CF inválido — saltando", flush=True)
                 continue
 
             try:
@@ -1091,60 +1263,57 @@ REGLAS ESTRICTAS E INQUEBRANTABLES:
                 )
                 reply_raw = response.message.content[0].text.strip().lower()
 
-                print(f"\n[DEBUG TEXTO CRUDO ({modelo_actual.split('/')[-1]}) - Intento {intento+1}]: {reply_raw}\n", flush=True)
+                print(f"\n[DEBUG CF ({modelo_actual.split('/')[-1]}) - Intento {intento+1}]: {reply_raw}\n", flush=True)
 
                 reply_raw = re.sub(r'^(bot|' + '|'.join(NOMBRES) + r'|ia|sistema):\s*', '', reply_raw)
 
                 if es_respuesta_basura(reply_raw, prohibir_muletilla=ya_uso_muletilla):
-                    print(f"[ALERTA INTENTO {intento+1}] Respuesta basura/genero/apodos/muletilla detectada: '{reply_raw[:50]}'. Reintentando...", flush=True)
+                    print(f"[ALERTA CF INTENTO {intento+1}] Basura detectada, reintentando...", flush=True)
                     registrar_evento_llave(KEY_ROTATIVA, "basura")
                     continue
                 elif contiene_ingles_sospechoso(reply_raw):
-                    print(f"[ALERTA INTENTO {intento+1}] Ingles detectado: '{reply_raw[:50]}'. Reintentando...", flush=True)
+                    print(f"[ALERTA CF INTENTO {intento+1}] Inglés detectado, reintentando...", flush=True)
                     registrar_evento_llave(KEY_ROTATIVA, "ingles")
                     continue
                 elif len(reply_raw) > 220:
-                    print(f"[ALERTA INTENTO {intento+1}] Respuesta muy larga. Reintentando...", flush=True)
+                    print(f"[ALERTA CF INTENTO {intento+1}] Muy larga, reintentando...", flush=True)
                     registrar_evento_llave(KEY_ROTATIVA, "muy_larga")
                     continue
                 else:
                     respuesta_valida = reply_raw
+                    print(f"[{ahora_str}] Respuesta desde CLOUDFLARE ✓", flush=True)
                     break
 
             except httpx.HTTPStatusError as e:
                 status_code = _status_de_exc(e)
                 cuerpo = _cuerpo_de_exc(e)
                 k_log = enmascarar_key(KEY_ROTATIVA)
-                # ★ NUEVO: incluir BODY del error para diagnosticar 429 (3036, 3040, rate limit)
                 print(f"[ERROR CF HTTP INTENTO {intento+1}] KEY: {k_log} | STATUS: {status_code} | BODY: {cuerpo[:300]}", flush=True)
 
                 if status_code == 429:
                     tipo = clasificar_error_429_cf(cuerpo)
                     if tipo == "diario":
-                        print(f"[CLASIFICACION] Cuota diaria de Neuronas agotada — ban hasta reset 00:00 UTC", flush=True)
+                        print(f"[CLASIFICACION] Cuota diaria CF agotada — ban hasta reset 00:00 UTC", flush=True)
                         banear_hasta_reset_utc(KEY_ROTATIVA, "cuota diaria agotada")
                     elif tipo == "minuto":
-                        print(f"[CLASIFICACION] Rate limit por minuto — pausa 2 min", flush=True)
+                        print(f"[CLASIFICACION] Rate limit CF — pausa 2 min", flush=True)
                         banear_llave(KEY_ROTATIVA, minutos=2)
                     else:
-                        print(f"[CLASIFICACION] 429 no reconocido — pausa 2 min por seguridad", flush=True)
+                        print(f"[CLASIFICACION] 429 CF no reconocido — pausa 2 min", flush=True)
                         banear_llave(KEY_ROTATIVA, minutos=2)
                     continue
 
                 if status_code in (401, 403):
-                    print(f"[CLASIFICACION] Auth inválida (401/403) — baneo largo de la cuenta", flush=True)
-                    banear_hasta_reset_utc(KEY_ROTATIVA, "auth inválida (401/403) — revisa el token")
+                    print(f"[CLASIFICACION] Auth CF inválida — ban hasta reset", flush=True)
+                    banear_hasta_reset_utc(KEY_ROTATIVA, "auth inválida (401/403)")
                     continue
 
                 if status_code in (400, 404):
-                    print(f"[CLASIFICACION] Error {status_code} (request/modelo) — no se banea, reintentando", flush=True)
                     continue
 
                 if status_code and status_code >= 500:
-                    print(f"[CLASIFICACION] Error {status_code} del servidor CF — no se banea, reintentando", flush=True)
                     continue
 
-                print(f"[CLASIFICACION] Error desconocido — no se banea, reintentando", flush=True)
                 continue
 
             except ValueError as e:
@@ -1157,12 +1326,31 @@ REGLAS ESTRICTAS E INQUEBRANTABLES:
                 k_log = enmascarar_key(KEY_ROTATIVA)
                 print(f"[ERROR CF TRANSPORTE INTENTO {intento+1}] KEY: {k_log} | {type(e).__name__}: {str(e)[:200]}", flush=True)
                 if _cf_en_cooldown():
-                    print(f"[{ahora_str}] Cooldown activado — saliendo del bucle a respaldo de emergencia", flush=True)
+                    print(f"[{ahora_str}] Cooldown CF activado — saliendo a Groq", flush=True)
                     break
                 continue
 
+        # ─── 2) Fallback: Groq ───
+        if not respuesta_valida and GROQ_KEYS:
+            print(f"[{ahora_str}] CF agotado — probando GROQ (rotación de {len(GROQ_KEYS)} keys)", flush=True)
+            modelo_groq = GROQ_MODEL_VOICE if usar_voz else GROQ_MODEL_CHAT
+            respuesta_valida = _intentar_groq(
+                messages=[
+                    {"role": "system", "content": PROMPT},
+                    {"role": "user",   "content": historial}
+                ],
+                max_tokens=160 if usar_voz else 140,
+                temperature=0.92,
+                model=modelo_groq,
+                ya_uso_muletilla=ya_uso_muletilla,
+                NOMBRES=NOMBRES
+            )
+            if respuesta_valida:
+                print(f"[{ahora_str}] Respuesta desde GROQ ✓", flush=True)
+
+        # ─── 3) Respaldo de emergencia ───
         if not respuesta_valida:
-            print(f"[{ahora_str}] [ALERTA] Los 3 intentos fallaron. Respaldo emergencia.", flush=True)
+            print(f"[{ahora_str}] [ALERTA] CF y GROQ fallaron. Respaldo emergencia.", flush=True)
             respuesta_valida = _respuesta_emergencia(usar_voz)
 
         if usar_voz:
@@ -1214,9 +1402,33 @@ def stats_llaves():
         "timestamp": ahora.isoformat(),
         "ventana_tracker_horas": VENTANA_TRACKER_HORAS,
         "eventos_por_llave": eventos_resumen,
-        "estado_llaves": estado_llaves,
+        "estado_llaves_cf": estado_llaves,
         "cf_cooldown_hasta": _cf_cooldown_hasta,
         "cf_en_cooldown": _cf_en_cooldown()
+    }), 200
+
+@app.route('/groq_status', methods=['GET'])
+def groq_status():
+    ahora = time.time()
+    with _groq_lock:
+        estado = []
+        for i, key in enumerate(GROQ_KEYS):
+            cooldown_hasta = _groq_cooldowns.get(key, 0)
+            activa = ahora >= cooldown_hasta
+            estado.append({
+                "index": i,
+                "key_preview": key[:10] + "...",
+                "activa": activa,
+                "segundos_restantes": max(0, int(cooldown_hasta - ahora)) if not activa else 0
+            })
+    activas = sum(1 for e in estado if e["activa"])
+    return jsonify({
+        "total_keys": len(GROQ_KEYS),
+        "keys_activas": activas,
+        "keys_en_cooldown": len(GROQ_KEYS) - activas,
+        "modelo_chat": GROQ_MODEL_CHAT,
+        "modelo_voz": GROQ_MODEL_VOICE,
+        "detalle": estado
     }), 200
 
 @app.route('/env_status', methods=['GET'])
@@ -1226,7 +1438,7 @@ def env_status():
     vars_interes = [
         "SOLO_LLAVES", "CLOUDFLARE_LLAVES", "LLAVES",
         "CF_ACCOUNTS", "CLOUDFLARE_ACCOUNTS", "LLAVES_TXT",
-        "SOLO_LLAVES_PATH",
+        "SOLO_LLAVES_PATH", "GROQ_KEYS",
     ]
     encontradas = {}
     for v in vars_interes:
@@ -1251,20 +1463,22 @@ def env_status():
     except Exception as e:
         archivos_secrets.append({"error": str(e)})
 
-    llaves = cargar_llaves()
-    llaves_resumen = [
+    llaves_cf = cargar_llaves()
+    llaves_cf_resumen = [
         {"account_id": a[:8] + "..." if len(a) > 8 else a,
          "api_token_preview": t[:8] + "..." if len(t) > 8 else t,
          "api_token_len": len(t)}
-        for (a, t) in llaves
+        for (a, t) in llaves_cf
     ]
 
     return jsonify({
         "env_vars_detectadas": encontradas,
         "archivos_en_etc_secrets": archivos_secrets,
-        "llaves_cargadas": len(llaves),
-        "detalle_llaves": llaves_resumen,
+        "llaves_cf_cargadas": len(llaves_cf),
+        "detalle_llaves_cf": llaves_cf_resumen,
+        "groq_keys_cargadas": len(GROQ_KEYS),
         "archivo_txt_en_cwd": os.path.exists(TXT_FILE),
+        "archivo_groq_txt_en_cwd": os.path.exists("groq_keys.txt"),
         "archivo_txt_en_secrets": os.path.exists("/etc/secrets/solo_llaves.txt"),
     }), 200
 
@@ -1273,7 +1487,8 @@ def health():
     return jsonify({
         "status": "ok",
         "ts": datetime.now(ZONA_HORARIA).isoformat(),
-        "cf_en_cooldown": _cf_en_cooldown()
+        "cf_en_cooldown": _cf_en_cooldown(),
+        "groq_keys": len(GROQ_KEYS)
     }), 200
 
 @app.route('/track_voice', methods=['POST'])
