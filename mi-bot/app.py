@@ -33,7 +33,7 @@ CF_TIMEOUT     = 15
 CF_CONNECT_TMO = 8
 
 # ─────────────────────────────────────────────────────────────
-# ★ CONFIG GROQ (PROVEEDOR FALLBACK — rotación round-robin)
+# ★ CONFIG GROQ (FALLBACK — modelos ACTUALES + reasoning_effort)
 # ─────────────────────────────────────────────────────────────
 def _cargar_groq_keys():
     keys = []
@@ -56,10 +56,14 @@ def _cargar_groq_keys():
     return keys
 
 GROQ_KEYS        = _cargar_groq_keys()
-GROQ_MODEL_CHAT  = os.environ.get("GROQ_MODEL_CHAT",  "openai/gpt-oss-20b")
-GROQ_MODEL_VOICE = os.environ.get("GROQ_MODEL_VOICE", "llama-3.1-8b-instant")
+# ★ Modelos ACTUALES (llama-3.3-70b-versatile y llama-3.1-8b-instant
+#   fueron descontinuados por Groq el 16-ago-2026)
+GROQ_MODEL_CHAT  = os.environ.get("GROQ_MODEL_CHAT",  "openai/gpt-oss-120b")
+GROQ_MODEL_VOICE = os.environ.get("GROQ_MODEL_VOICE", "openai/gpt-oss-20b")
 GROQ_URL         = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_TIMEOUT     = 20
+GROQ_TIMEOUT     = 30   # subido por modelos de razonamiento
+GROQ_MAX_TOKENS_CHAT  = 500  # ★ más alto: gpt-oss razona antes de responder
+GROQ_MAX_TOKENS_VOICE = 600  # ★ ídem para voz
 
 _groq_key_index = 0
 _groq_cooldowns = {}
@@ -67,6 +71,7 @@ _groq_lock      = threading.Lock()
 
 if GROQ_KEYS:
     print(f"[GROQ] {len(GROQ_KEYS)} keys cargadas — fallback de Cloudflare", flush=True)
+    print(f"[GROQ] Modelos: chat={GROQ_MODEL_CHAT}  voz={GROQ_MODEL_VOICE}", flush=True)
 else:
     print(f"[GROQ] ⚠️ Sin GROQ_KEYS configuradas — solo Cloudflare", flush=True)
 
@@ -713,7 +718,7 @@ def llamar_cloudflare_ai(messages, account_id, api_token, model,
     raise ultimo_error if ultimo_error else httpx.ConnectError("CF_UNKNOWN_ERROR")
 
 # ─────────────────────────────────────────────────────────────
-# ★ GROQ — LLAMADAS Y ROTACIÓN
+# ★ GROQ — LLAMADAS Y ROTACIÓN (con reasoning_effort para gpt-oss)
 # ─────────────────────────────────────────────────────────────
 def _activar_groq_cooldown(key, segundos, motivo=""):
     with _groq_lock:
@@ -745,6 +750,12 @@ def _llamar_groq_una_vez(key, messages, max_tokens, temperature, model):
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+
+    # ★ gpt-oss razona antes de responder → bajar esfuerzo para que
+    #   quede presupuesto de tokens para el texto visible
+    if "gpt-oss" in model:
+        payload["reasoning_effort"] = "low"
+
     timeout = httpx.Timeout(GROQ_TIMEOUT, connect=8)
     with httpx.Client(timeout=timeout, trust_env=False) as client:
         resp = client.post(GROQ_URL, headers=headers, json=payload)
@@ -763,17 +774,32 @@ def _llamar_groq_una_vez(key, messages, max_tokens, temperature, model):
         _activar_groq_cooldown(key, 24 * 3600, f"auth {resp.status_code}")
         raise RuntimeError(f"Groq auth {resp.status_code}")
 
+    if resp.status_code == 404:
+        # Modelo retirado o no disponible
+        raise RuntimeError(f"Groq 404 (modelo retirado?): {resp.text[:150]}")
+
     if resp.status_code >= 400:
-        raise RuntimeError(f"Groq HTTP {resp.status_code}: {resp.text[:120]}")
+        raise RuntimeError(f"Groq HTTP {resp.status_code}: {resp.text[:150]}")
 
     data = resp.json()
+
     try:
-        texto = data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        msg = choice.get("message", {}) or {}
+        texto = msg.get("content") or ""
     except (KeyError, IndexError, TypeError):
-        raise RuntimeError(f"Groq respuesta sin texto: {str(data)[:120]}")
+        raise RuntimeError(f"Groq respuesta sin texto: {str(data)[:150]}")
 
     if not texto or not texto.strip():
-        raise RuntimeError("Groq respuesta vacía")
+        # ★ Diagnóstico completo para respuestas vacías
+        finish  = choice.get("finish_reason", "?")
+        usage   = data.get("usage", {}) or {}
+        details = usage.get("completion_tokens_details", {}) or {}
+        raise RuntimeError(
+            f"Groq respuesta vacía (model={model}, finish={finish}, "
+            f"out_tokens={usage.get('completion_tokens')}, "
+            f"reasoning_tokens={details.get('reasoning_tokens')})"
+        )
 
     return texto.strip().lower()
 
@@ -792,7 +818,7 @@ def _intentar_groq(messages, max_tokens, temperature, model, ya_uso_muletilla, N
         try:
             texto = _llamar_groq_una_vez(key, messages, max_tokens, temperature, model)
         except Exception as e:
-            print(f"[GROQ] intento {intento+1} key={k_short} falló: {type(e).__name__}: {str(e)[:120]}", flush=True)
+            print(f"[GROQ] intento {intento+1} key={k_short} falló: {type(e).__name__}: {str(e)[:150]}", flush=True)
             continue
 
         texto_limpio = re.sub(r'^(bot|' + '|'.join(NOMBRES) + r'|ia|sistema):\s*', '', texto)
@@ -804,7 +830,7 @@ def _intentar_groq(messages, max_tokens, temperature, model, ya_uso_muletilla, N
             print(f"[GROQ] intento {intento+1} inglés detectado, reintentando", flush=True)
             continue
         if len(texto_limpio) > 220:
-            print(f"[GROQ] intento {intento+1} muy largo, reintentando", flush=True)
+            print(f"[GROQ] intento {intento+1} muy largo ({len(texto_limpio)} chars), reintentando", flush=True)
             continue
 
         print(f"[GROQ OK] intento {intento+1} key={k_short} modelo={model}", flush=True)
@@ -829,7 +855,7 @@ def _intentar_groq_voz(texto_original):
                     {"role": "system", "content": PROMPT_VOZ},
                     {"role": "user", "content": f"Transforma este mensaje: {texto_original}"}
                 ],
-                max_tokens=80,
+                max_tokens=GROQ_MAX_TOKENS_VOICE,
                 temperature=0.45,
                 model=GROQ_MODEL_VOICE
             )
@@ -840,7 +866,7 @@ def _intentar_groq_voz(texto_original):
                 texto = recortar_a_palabras(texto, 8)
             return texto
         except Exception as e:
-            print(f"[GROQ-VOZ] intento {intento+1} falló: {str(e)[:120]}", flush=True)
+            print(f"[GROQ-VOZ] intento {intento+1} falló: {type(e).__name__}: {str(e)[:150]}", flush=True)
             continue
 
     return None
@@ -1330,7 +1356,7 @@ REGLAS ESTRICTAS E INQUEBRANTABLES:
                     break
                 continue
 
-        # ─── 2) Fallback: Groq ───
+        # ─── 2) Fallback: Groq (max_tokens 500 por reasoning de gpt-oss) ───
         if not respuesta_valida and GROQ_KEYS:
             print(f"[{ahora_str}] CF agotado — probando GROQ (rotación de {len(GROQ_KEYS)} keys)", flush=True)
             modelo_groq = GROQ_MODEL_VOICE if usar_voz else GROQ_MODEL_CHAT
@@ -1339,7 +1365,7 @@ REGLAS ESTRICTAS E INQUEBRANTABLES:
                     {"role": "system", "content": PROMPT},
                     {"role": "user",   "content": historial}
                 ],
-                max_tokens=160 if usar_voz else 140,
+                max_tokens=GROQ_MAX_TOKENS_VOICE if usar_voz else GROQ_MAX_TOKENS_CHAT,
                 temperature=0.92,
                 model=modelo_groq,
                 ya_uso_muletilla=ya_uso_muletilla,
@@ -1428,6 +1454,8 @@ def groq_status():
         "keys_en_cooldown": len(GROQ_KEYS) - activas,
         "modelo_chat": GROQ_MODEL_CHAT,
         "modelo_voz": GROQ_MODEL_VOICE,
+        "max_tokens_chat": GROQ_MAX_TOKENS_CHAT,
+        "max_tokens_voz": GROQ_MAX_TOKENS_VOICE,
         "detalle": estado
     }), 200
 
@@ -1439,6 +1467,7 @@ def env_status():
         "SOLO_LLAVES", "CLOUDFLARE_LLAVES", "LLAVES",
         "CF_ACCOUNTS", "CLOUDFLARE_ACCOUNTS", "LLAVES_TXT",
         "SOLO_LLAVES_PATH", "GROQ_KEYS",
+        "GROQ_MODEL_CHAT", "GROQ_MODEL_VOICE",
     ]
     encontradas = {}
     for v in vars_interes:
@@ -1488,7 +1517,9 @@ def health():
         "status": "ok",
         "ts": datetime.now(ZONA_HORARIA).isoformat(),
         "cf_en_cooldown": _cf_en_cooldown(),
-        "groq_keys": len(GROQ_KEYS)
+        "groq_keys": len(GROQ_KEYS),
+        "groq_model_chat": GROQ_MODEL_CHAT,
+        "groq_model_voz": GROQ_MODEL_VOICE,
     }), 200
 
 @app.route('/track_voice', methods=['POST'])
